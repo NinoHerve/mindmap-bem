@@ -45,6 +45,16 @@ def close_mask(
     return closed[pad:-pad, pad:-pad, pad:-pad]
 
 
+def near_mask(
+    mask: np.ndarray,
+    reference: np.ndarray,
+    distance: float,
+    zooms: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> np.ndarray:
+    """Voxels of ``mask`` within ``distance`` mm of a voxel of ``reference``."""
+    return mask.astype(bool) & (distance_transform_edt(~reference.astype(bool), sampling=zooms) <= distance)
+
+
 def fill_mask_all_axes(mask: np.ndarray) -> np.ndarray:
     """
     Applies binary_fill_holes across all three primary axes to seal

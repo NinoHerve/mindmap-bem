@@ -139,6 +139,19 @@ layers:
   skin:        [outer_skull, Scalp]
 ```
 
+An optional `skull_base` section lets the skull close just below the brain
+(`close_skull_base`, see Parameters):
+
+```yaml
+skull_base:
+  vessels: [Vessels]            # categories kept in the inner skull only next to the brain
+  foramen_magnum: [Cerebellum]  # the inner skull is cut below their lowest voxel
+```
+
+Without it, only the bone is restricted: the outer skull keeps the bone within
+`skull_thickness` of the inner skull, but the inner skull still follows the
+vessels and the spinal canal down to its z floor.
+
 The bundled `charm` preset ([`data/charm.yml`](https://github.com/NinoHerve/mindmap-bem/blob/main/src/mindmap_bem/data/charm.yml))
 maps CHARM's detailed `segmentation/labeling.nii.gz` (not `final_tissues.nii.gz`).
 Use `--labels my_labels.yml` with `build` for other segmenters.
@@ -150,13 +163,28 @@ orientation and voxel size works. All lengths are in mm.
 
 | parameter | default | meaning |
 |---|---|---|
-| `z_floors` | inner 45, outer 35, skin 20 | height above the **bottom of the field of view** below which each mask is cut, to cap the surfaces above the neck. Adjust for scans with an unusual inferior extent |
+| `close_skull_base` | True | close both skull surfaces just below the brain, so the face, jaw and neck count as scalp, not bone (`--no-close-skull-base` to keep them in the skull). See below |
+| `skull_thickness` | 10 | with `close_skull_base`: bone farther than this from the inner skull is left out of the outer skull |
+| `vessel_reach` | 3 | with `close_skull_base`: vessel voxels farther than this from the rest of the inner skull are left out of it |
+| `z_floors` | inner 45, outer 35, skin 20 | height above the **bottom of the field of view** below which each mask is cut, to cap the surfaces above the neck. With `close_skull_base` the outer skull has no floor (it closes under the brain) unless you give one. Adjust for scans with an unusual inferior extent |
 | `closing_radius` | 10 | morphological closing of each mask |
-| `n_smooth` | 20 | Laplacian smoothing iterations per step |
+| `n_smooth` | 10 | Laplacian smoothing iterations per step. Lower follows the masks more closely (10: surfaces a median 0.4 mm inside their masks, 20: 0.7 mm); below 5 the voxel steps start to show |
 | `iterations` | 100 | fitting iterations |
 | `inner_gap` | 2 | minimum gap between consecutive layers: each layer stays this far outside both the previous layer's mask and its fitted surface. Sets the minimum skull thickness |
 | `step_size` | 0.6 | displacement per iteration |
 | `init_radius` | from the mask | starting sphere radius around the mask's centre of mass; by default just large enough to enclose the mask (+ 5 mm) |
+
+**Below the skull base.** By default the skull is closed just below the brain:
+the outer skull keeps only the bone within `skull_thickness` of the inner
+skull, and the inner skull stops at the foramen magnum instead of following the
+vessels down the neck. The face, jaw and neck then belong to the scalp
+compartment (0.3 S/m in MNE's default), which is closer to the soft tissue that
+fills most of that region than the skull's 0.006 S/m. On MNE `sample` and 4
+ds000117 subjects this halved the fraction of EEG sources mislocalised against
+the FLASH BEM, mostly at the base of the brain (details in
+[`docs/decisions.md`](https://github.com/NinoHerve/mindmap-bem/blob/main/docs/decisions.md)).
+Use `close_skull_base=False` (`--no-close-skull-base`) to get the 0.1.0
+behaviour, e.g. to model the jaw as bone on purpose.
 
 ## Checking and viewing the result
 
@@ -200,8 +228,9 @@ moving along the normals would fold a few triangles of the surface onto
 itself. The fit prevents this: after each iteration it undoes the moves that
 folded the surface (the fold guard), so the surfaces it returns never fold.
 The count of undone moves is in `layer.field_data["n_reverted"]`. It is 0 for
-most heads; on ds000117, 2 of 16 subjects needed it, with no other effect than a
-few thinner triangles at the skull base.
+most heads. With the 0.2.0 defaults no ds000117 subject needs it; with 0.1.0's
+(jaw kept, `n_smooth` 20), 2 of 16 did, with no other effect than a few thinner
+triangles at the skull base.
 
 A region the guard keeps holding back can stay short of its target, and in the
 worst case cross the next layer. `build_bem` checks every BEM before writing

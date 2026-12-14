@@ -9,6 +9,9 @@ and its fitted surface, so it encloses the previous one even where that one
 stopped short of, or went past, its mask. ``build_bem`` still checks the
 layers (``check_bem``) and refuses to write ones that aren't closed and nested.
 
+By default both skull surfaces close just below the brain (``close_skull_base``):
+the face, jaw and neck count as scalp, not bone. See ``docs/decisions.md``.
+
 Author: Nino Herve
 License: MIT
 """
@@ -22,8 +25,8 @@ import pyvista as pv
 
 from mindmap_bem.fitting import fit_surface_to_mask, surface_to_mask, to_ras
 from mindmap_bem.io import check_bem_files, make_volume_info, polydata_transform, ras_to_tkras, write_bem_surfaces
-from mindmap_bem.labels import read_bem_labels
-from mindmap_bem.masks import close_mask, labels_to_mask, prepare_mask, signed_distance_interpolator
+from mindmap_bem.labels import read_bem_labels, read_skull_base
+from mindmap_bem.masks import close_mask, labels_to_mask, near_mask, prepare_mask, signed_distance_interpolator
 from mindmap_bem.quality import _bem_report
 
 # mm above the bottom of the field of view removed below each layer
@@ -37,7 +40,10 @@ def build_bem_layers(
     brain_mask: nib.spatialimages.SpatialImage | None = None,
     closing_radius: float = 10.0,
     z_floors: dict[str, float | None] | None = None,
-    n_smooth: int = 20,
+    n_smooth: int = 10,
+    close_skull_base: bool = True,
+    skull_thickness: float = 10.0,
+    vessel_reach: float = 3.0,
     **kwargs,
 ) -> dict[str, pv.PolyData]:
     """
@@ -62,10 +68,33 @@ def build_bem_layers(
 
     z_floors: dict | None
         Per-layer floor (mm above the bottom of the field of view), see
-        ``DEFAULT_Z_FLOORS``. Set a layer to None to disable.
+        ``DEFAULT_Z_FLOORS``. Set a layer to None to disable. With
+        ``close_skull_base`` the outer skull has no floor unless given here.
 
     n_smooth: int
         Laplacian smoothing iterations per fitting step.
+
+    close_skull_base: bool
+        Close both skull surfaces just below the brain, so that the face, jaw
+        and neck count as scalp rather than bone (default). Below the skull
+        base the head is mostly soft tissue, and treating it as bone blocks
+        the currents of the basal sources (see ``docs/decisions.md``). False
+        keeps all the bone of the segmentation in the outer skull, down to
+        the z floors.
+
+        The outer skull keeps only the bone within ``skull_thickness`` mm of
+        the inner skull. The label config's optional ``skull_base`` section
+        (see ``mindmap_bem.labels``, set in the ``charm`` preset) also keeps
+        the inner skull off the neck vessels and cuts it at the foramen
+        magnum; without it, only the bone is restricted.
+
+    skull_thickness: float
+        With ``close_skull_base``: bone farther than this (mm) from the inner
+        skull is left out of the outer skull.
+
+    vessel_reach: float
+        With ``close_skull_base``: vessel voxels farther than this (mm) from
+        the rest of the inner skull are left out of it.
 
     kwargs: dict
         Passed to ``fit_surface_to_volume`` (iterations, step_size, ...).
@@ -75,19 +104,31 @@ def build_bem_layers(
     layers: dict[str, pv.PolyData]
         ``inner_skull``, ``outer_skull`` and ``skin`` surfaces in scanner RAS (mm).
     """
+    skull_base = read_skull_base(labels)
     if not (isinstance(labels, dict) and "layers" not in labels):
         labels = read_bem_labels(labels)
 
-    z_floors = {**DEFAULT_Z_FLOORS, **(z_floors or {})}
+    no_outer_floor = {"outer_skull": None} if close_skull_base else {}
+    z_floors = {**DEFAULT_Z_FLOORS, **no_outer_floor, **(z_floors or {})}
 
     # fit on a RAS grid so that the z floors act along inferior -> superior
     seg = to_ras(seg)
     seg_data = np.asanyarray(seg.dataobj)
     zooms = tuple(float(z) for z in seg.header.get_zooms()[:3])
 
-    def layer_mask(layer):
-        mask = close_mask(labels_to_mask(seg_data, labels[layer]), closing_radius, zooms)
+    def to_img(mask):
         return nib.Nifti1Image(mask.astype(np.uint8), seg.affine)
+
+    def layer_mask(layer):
+        return to_img(close_mask(labels_to_mask(seg_data, labels[layer]), closing_radius, zooms))
+
+    if close_skull_base:
+        inner, outer = _skull_base_masks(
+            seg_data, labels, skull_base, zooms, closing_radius, skull_thickness, vessel_reach,
+        )
+        skull_masks = {"inner_skull": to_img(inner), "outer_skull": to_img(outer)}
+    else:
+        skull_masks = {layer: layer_mask(layer) for layer in ("inner_skull", "outer_skull")}
 
     # brain constraint (only its distance field is needed)
     brain_interp = None
@@ -104,13 +145,13 @@ def build_bem_layers(
 
     # inner skull
     iskull_mesh, iskull_interp = fit_surface_to_mask(
-        layer_mask("inner_skull"), inner_interpolator=brain_interp,
+        skull_masks["inner_skull"], inner_interpolator=brain_interp,
         z_floor=z_floors["inner_skull"], n_smooth=n_smooth, **kwargs,
     )
 
     # outer skull
     oskull_mesh, oskull_interp = fit_surface_to_mask(
-        layer_mask("outer_skull"), inner_interpolator=enclosed(iskull_mesh, iskull_interp),
+        skull_masks["outer_skull"], inner_interpolator=enclosed(iskull_mesh, iskull_interp),
         z_floor=z_floors["outer_skull"], n_smooth=n_smooth, **kwargs,
     )
 
@@ -125,6 +166,41 @@ def build_bem_layers(
         "outer_skull": oskull_mesh,
         "skin": skin_mesh,
     }
+
+
+def _skull_base_masks(seg_data, labels, skull_base, zooms, closing_radius, thickness, reach):
+    """
+    Inner- and outer-skull masks closed just below the brain (RAS grid).
+
+    - inner: the inner-skull labels without the vessels, plus the vessel
+      voxels within ``reach`` mm of them, cut below the lowest voxel of the
+      foramen-magnum labels;
+    - outer: the inner mask plus the bone (outer-skull labels that aren't
+      inner-skull labels) within ``thickness`` mm of it.
+    """
+    vessels = set(skull_base["vessels"])
+    core = labels_to_mask(seg_data, [i for i in labels["inner_skull"] if i not in vessels])
+    if not core.any():
+        raise ValueError("The inner skull is empty without its vessel labels (check the label config).")
+
+    # foramen magnum: everything below the lowest voxel of these labels is left out
+    cut = 0
+    if skull_base["foramen_magnum"]:
+        levels = np.nonzero(labels_to_mask(seg_data, skull_base["foramen_magnum"]).any(axis=(0, 1)))[0]
+        cut = int(levels[0]) if len(levels) else 0
+    core[:, :, :cut] = False
+
+    inner = core
+    if vessels:
+        inner = core | near_mask(labels_to_mask(seg_data, sorted(vessels)), core, reach, zooms)
+    inner = close_mask(inner, closing_radius, zooms)
+    inner[:, :, :cut] = False
+
+    bone_ids = sorted(set(labels["outer_skull"]) - set(labels["inner_skull"]))
+    outer = inner | near_mask(labels_to_mask(seg_data, bone_ids), inner, thickness, zooms)
+    outer = close_mask(outer, closing_radius, zooms)
+
+    return inner, outer
 
 
 def _union(*fields):

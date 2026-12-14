@@ -11,12 +11,12 @@ from mindmap_bem.io import (
     setup_mne_subject,
     write_bem_surfaces,
 )
-from mindmap_bem.labels import list_presets, read_bem_labels
+from mindmap_bem.labels import list_presets, read_bem_labels, read_skull_base
 from mindmap_bem.masks import close_mask, signed_distance_interpolator
 from mindmap_bem.quality import check_bem, common_leadfields, count_folds, folded_faces, layer_gaps, lnmag, rdm
 from mindmap_bem import datasets, viz
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "datasets",
@@ -50,4 +50,5 @@ __all__ = [
     "write_bem_surfaces",
     "list_presets",
     "read_bem_labels",
+    "read_skull_base",
 ]

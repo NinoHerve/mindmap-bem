@@ -7,6 +7,138 @@ rediscovered.
 
 ---
 
+## 2026-12-14: default smoothing `n_smooth` lowered from 20 to 10
+
+**Problem.** The Laplacian smoothing that keeps the mesh regular also shrinks it:
+with 20 rounds per iteration the surfaces lay a median 0.7 mm inside their masks
+(about 1.6 mm at the 95th percentile), more at sharp features such as the nose. Less
+smoothing had been avoided for fear of folds, but that was never observed: the
+folds of 0.1.0's development (sub-06 and the synthetic head with VTK 9.3, at the
+skull base and the rim of the z-floor cut) came from VTK's smoothing and are
+prevented by the fold guard (entries below). The manuscript already used 10 since
+2026-12-11 (16 of 16 subjects valid).
+
+**Decision.** `n_smooth = 10` by default.
+
+**Evidence.** Sweep of 20, 10, 5 and 2 with the skull closed below the brain, on
+MNE `sample` and ds000117 sub-15, sub-06, sub-13 and sub-01:
+
+| `n_smooth` | `check_bem` | folds | fold-guard reverts | smallest triangle angle | inside mask, median | inner → outer skull gap, min | EEG RDM vs FLASH (`sample`) |
+|---|---|---|---|---|---|---|---|
+| 20 | 5/5 | 0 | 0 | 46–50° | 0.7 mm | 1.74–1.95 mm | 0.036 |
+| 10 | 5/5 | 0 | 0 | 40–49° | 0.37 mm | 1.67–1.82 mm | 0.038 |
+| 5 | 5/5 | 0 | 0 | 34–45° | 0.19 mm | 1.64–1.76 mm | 0.040 |
+| 2 | 5/5 | 0 | 0 | 19–37° | 0.08 mm | 1.62–1.65 mm | 0.041 |
+
+- Halving the smoothing halves the offset from the masks. Mesh quality degrades
+  slowly, and no level folds.
+- The EEG barely changes (basal RDM p99 0.197–0.200 at every level): MNE
+  downsamples to ico-4 (~5 mm triangles), so the finer detail mostly doesn't reach
+  the forward model. The gain is a closer fit to the segmentation, and shapes that
+  look right (nose, lips, ears).
+- At 2 the outer skull starts to show the 1 mm voxel steps of the segmentation:
+  noise, not anatomy. 10 keeps a margin above that; 5 is also safe.
+- All 16 ds000117 subjects with the 0.2.0 defaults (skull closed below the brain,
+  `n_smooth` 10): all pass `check_bem`, no folds in any layer, the fold guard never
+  acts (sub-06 and sub-13 needed it with 0.1.0's defaults), smallest triangle angle
+  ≥ 35.9°, smallest gaps 1.67–1.82 mm (inner → outer skull) and 3.17–4.10 mm
+  (outer skull → skin), and MNE accepts all 16 (ico-4).
+
+---
+
+## 2026-12-14: the skull is closed below the brain; face and neck count as scalp (`close_skull_base`)
+
+**Problem.** Up to 0.1.0, the outer skull wrapped all of CHARM's bone down to its
+z floor: it ran in front of the face, around the jaw and into the neck. The
+inner skull followed the arteries and veins down the neck, because the `charm`
+preset puts every vessel label in it. Everything between the two surfaces is
+bone (0.006 S/m), so the face and part of the neck became a large insulating
+block under the frontal and temporal lobes. The manuscript (ds000117, 16
+subjects, FLASH BEM as reference) found that mindmap-bem mislocalised about 3
+times more sources than the skull-conductivity baseline, in the orbitofrontal
+cortex, the temporal pole and the ventral temporal lobe. Its lowest inner-skull
+point was ≥ 10 mm below FLASH's in 10 of 16 subjects (up to 28 mm).
+
+**Decision.** By default both skull surfaces close just below the brain, and the
+region underneath belongs to the scalp compartment (`close_skull_base=True`).
+- Below the skull base the head is mostly muscle, fat, glands and blood. Mandible,
+  maxilla and vertebrae are a minority, and the airways don't conduct. 0.006 S/m
+  is far more insulating than any real mix of these; 0.3 S/m is closer.
+- The neck is the main path out of the head for the currents of basal sources.
+  Modelling it as bone blocks that path.
+- The bone that matters for EEG lies between the sources and the scalp: the skull
+  base itself (orbital roofs, middle fossa floor, petrous bone). Closing just
+  below the brain keeps it.
+- MNE's FLASH BEM, the most anatomical of its BEMs, closes the skull in the same
+  place. MNE's watershed BEM doesn't (its outer skull is the scalp shrunk by 3 mm).
+
+**Method.** The skull base is not detected directly. The brain lies on it, so the
+mask is restricted by distance to the brain:
+1. Inner skull: the inner-skull labels minus the vessels, plus the vessel voxels
+   within `vessel_reach` (3 mm) of them. This keeps the venous sinuses and the
+   circle of Willis but not the neck vessels. Everything below the lowest
+   cerebellum voxel (≈ the foramen magnum) is cut.
+2. Outer skull: the inner-skull mask plus the bone within `skull_thickness`
+   (10 mm) of it. The vault and the skull base stay; the face, jaw and vertebrae
+   (2–5 cm below the brain) drop out. The outer skull has no z floor.
+3. Skin: unchanged.
+
+The vessel and foramen-magnum labels come from the label config's optional
+`skull_base` section (set in the `charm` preset). Bone = the outer-skull labels
+that aren't inner-skull labels, so the distance rule works with any config.
+
+**The foramen-magnum cut is needed.** The first prototype had no cut. CHARM's
+brainstem and CSF run down the spinal canal (to 9 mm above the bottom of the
+image on `sample`), so the vertebrae around them were within 10 mm of the
+"brain". The result was an outer skull with a tube around the cervical spine,
+reaching lower than in 0.1.0.
+
+**Evidence.** Fits with the prototype, which matches the package to 10⁻⁵ mm. EEG
+against FLASH's (MNE ico-4, 0.3/0.006/0.3 S/m), "basal" = lowest 20% of sources.
+On ds000117 the manuscript's shared skin was used, so only the skull changes, and
+"mislocalised" is its noise-free single-dipole scan (localisation error > 0).
+
+| head | BEM | RDM median | RDM p95 | basal RDM p99 | mislocalised | basal mislocalised |
+|---|---|---|---|---|---|---|
+| sample | 0.1.0 | 0.057 | 0.164 | 0.375 | | |
+| | closed, T = 10 | 0.036 | 0.091 | 0.197 | | |
+| sub-15 | 0.1.0 | 0.078 | 0.231 | 0.601 | 15.7% | 46.6% |
+| | closed, T = 10 | 0.053 | 0.121 | 0.288 | 5.3% | 18.8% |
+| | FLASH, skull 0.01 S/m | 0.064 | 0.095 | 0.141 | 2.0% | 2.9% |
+| sub-06 | 0.1.0 | 0.078 | 0.199 | 0.493 | 9.8% | 35.0% |
+| | closed, T = 10 | 0.055 | 0.097 | 0.273 | 2.2% | 8.5% |
+| sub-13 | 0.1.0 | 0.064 | 0.147 | 0.437 | 8.1% | 30.2% |
+| | closed, T = 10 | 0.054 | 0.111 | 0.274 | 4.0% | 14.9% |
+| sub-01 | 0.1.0 | 0.072 | 0.169 | 0.500 | 10.1% | 36.2% |
+| | closed, T = 10 | 0.058 | 0.107 | 0.273 | 5.0% | 17.6% |
+
+- Every fit passes `check_bem`, and MNE accepts it.
+- The lowest outer-skull point moves to within 1–6 mm of FLASH's. In 0.1.0 it was
+  20–43 mm below it.
+- Median RDM is now below the skull-conductivity baseline (FLASH with 0.01 S/m).
+  The basal tail and the mislocalisation are still about twice the baseline's:
+  some error at the skull base remains.
+
+**Skull thickness T.** 10, 15 and 20 mm were compared. 10 mm was best in every
+head (sample basal RDM p99: 0.197, 0.215, 0.274). At 20 mm the outer skull starts
+to take in the sinuses and the top of the facial bones. Slices showed no vault or
+skull-base bone (petrous ridge, occiput) lost at 10 mm.
+
+**Known limit.** The inner skull stops 3–6 mm above FLASH's at the foramen
+magnum, because the cut is at the lowest cerebellum voxel. The region is small,
+so the cut was left there.
+
+**Alternatives not chosen.**
+- A height map (the lowest brain voxel of each column, minus T) follows the
+  fossae, but needs filling in where no brain lies above and assumes an upright
+  head.
+- Keeping "the bone connected to the vault" doesn't work alone: CHARM's bone is
+  one piece from the vault to the jaw.
+- A FEM model with CHARM's tissues (compact and spongy bone, muscle, air, the
+  openings of the skull base) would remove the choice altogether.
+
+---
+
 ## 2026-11-23: minimum gap between layers (`inner_gap`) lowered from 3 to 2 mm
 
 **Problem.** Each layer is kept at least `inner_gap` mm outside the previous

@@ -6,7 +6,8 @@ label_map:
   Cerebellum_WM: [7, 46]
   Cerebellum_Cortex: [8, 47]
   Subcortical_Structures: [10, 11, 12, 13, 16, 17, 18, 26, 28, 49, 50, 51, 52, 53, 54, 58, 60, 80]
-  Vascular_Internal: [30, 62, 31, 63, 502, 514]
+  Vessels: [30, 62, 502, 514]   # vessel, artery, vein: also run down the neck
+  Choroid_Plexus: [31, 63]
   Nerves_Chiasm: [85, 530]
   Ventricles: [4, 5, 14, 15, 43, 44, 72]
   CSF_Fluid: [24, 520]
@@ -30,7 +31,8 @@ layers:
     - Cerebellum_WM
     - Cerebellum_Cortex
     - Subcortical_Structures
-    - Vascular_Internal
+    - Vessels
+    - Choroid_Plexus
     - Nerves_Chiasm
     - Ventricles
     - CSF_Fluid
@@ -47,3 +49,9 @@ layers:
     - Muscle_Eyes
     - Soft_Tissue_Mucosa
     - Spinal_Cord
+
+# --- SKULL BASE (optional section, see mindmap_bem.labels)
+# Used when build_bem_layers closes the skull below the brain (close_skull_base, the default).
+skull_base:
+  vessels: [Vessels]                                   # kept only next to the brain/CSF
+  foramen_magnum: [Cerebellum_WM, Cerebellum_Cortex]   # inner skull cut below their lowest voxel

@@ -8,7 +8,7 @@ import pytest
 
 import mindmap_bem as mb
 from mindmap_bem.cli import main as cli_main
-from mindmap_bem.masks import close_mask, prepare_mask
+from mindmap_bem.masks import close_mask, near_mask, prepare_mask
 
 # synthetic head: concentric spheres around the world origin
 RADII = {"brain": 28, "bone": 34, "scalp": 40}
@@ -68,6 +68,23 @@ def test_charm_preset():
     assert "charm" in mb.list_presets()
     labels = mb.read_bem_labels("charm")
     assert set(labels["inner_skull"]) < set(labels["outer_skull"]) < set(labels["skin"])
+
+
+def test_read_skull_base():
+    sb = mb.read_skull_base("charm")
+    assert sb["vessels"] == [30, 62, 502, 514]
+    assert sb["foramen_magnum"] == [7, 8, 46, 47]
+    # the vessels are still part of the inner skull
+    assert set(sb["vessels"]) <= set(mb.read_bem_labels("charm")["inner_skull"])
+    # no section, or an already resolved config: nothing to filter
+    empty = {"vessels": [], "foramen_magnum": []}
+    assert mb.read_skull_base(LABELS) == empty
+    assert mb.read_skull_base(mb.read_bem_labels(LABELS)) == empty
+
+
+def test_read_skull_base_unknown_category():
+    with pytest.raises(KeyError, match="skull_base"):
+        mb.read_skull_base({**LABELS, "skull_base": {"vessels": ["Nope"]}})
 
 
 def test_presets_use_every_category():
@@ -307,6 +324,112 @@ def test_brain_mask_grid_check(seg):
     other = nib.Nifti1Image(np.zeros((10, 10, 10), dtype=np.uint8), np.eye(4))
     with pytest.raises(ValueError, match="same voxel grid"):
         mb.build_bem_layers(seg, LABELS, brain_mask=other, z_floors=NO_FLOORS)
+
+
+# --- skull base -----------------------------------------------------------
+
+def test_near_mask_in_mm():
+    ref = np.zeros((5, 5, 30), dtype=bool)
+    ref[:, :, 0] = True
+    mask = np.ones_like(ref)
+    # 10 mm from the reference slice: 10 slices of 1 mm, 4 slices of 2.5 mm
+    for zooms, n in [((1.0, 1.0, 1.0), 10), ((1.0, 1.0, 2.5), 4)]:
+        near = near_mask(mask, ref, 10.0, zooms)
+        assert near[:, :, :n + 1].all() and not near[:, :, n + 1:].any(), zooms
+
+
+SB_IDS = {"brain": 1, "bone": 2, "scalp": 3, "cerebellum": 4, "vessel": 5}
+SB_LABELS = {
+    "label_map": {"Brain": [1], "Bone": [2], "Scalp": [3], "Cerebellum": [4], "Vessels": [5]},
+    "layers": {
+        "inner_skull": ["Brain", "Cerebellum", "Vessels"],
+        "outer_skull": ["inner_skull", "Bone"],
+        "skin": ["outer_skull", "Scalp"],
+    },
+    "skull_base": {"vessels": ["Vessels"], "foramen_magnum": ["Cerebellum"]},
+}
+SB_BRAIN_Z = 10.0                           # centre of the brain and skull spheres
+SB_BRAIN_BOTTOM = SB_BRAIN_Z - RADII["brain"]
+
+
+def make_head_with_jaw() -> nib.Nifti1Image:
+    """
+    Spherical brain (its lower part labelled cerebellum) and skull, a large scalp,
+    and below the skull: a bone "jaw", a brainstem in a bone "vertebra" ring, and a
+    vessel running down from the brain.
+    """
+    shape = (130, 130, 130)
+    affine = np.diag([1.0, 1.0, 1.0, 1.0])
+    affine[:3, 3] = -np.array(shape) / 2
+    x, y, z = np.moveaxis(nib.affines.apply_affine(affine, np.indices(shape).reshape(3, -1).T), 1, 0)
+    x, y, z = (a.reshape(shape) for a in (x, y, z))
+    r = np.sqrt(x**2 + y**2 + (z - SB_BRAIN_Z)**2)
+    stem = np.hypot(x, y + 5)
+
+    vol = np.zeros(shape, dtype=np.int16)
+    vol[np.sqrt(x**2 + y**2 + z**2) <= 58] = SB_IDS["scalp"]
+    vol[np.sqrt(x**2 + (y - 20)**2 + (z + 38)**2) <= 8] = SB_IDS["bone"]           # jaw, 16 mm below the brain
+    vol[(stem > 4) & (stem <= 9) & (z >= -50) & (z <= -32)] = SB_IDS["bone"]       # vertebra
+    vol[r <= RADII["bone"]] = SB_IDS["bone"]
+    vol[r <= RADII["brain"]] = SB_IDS["brain"]
+    vol[(r <= RADII["brain"]) & (z < SB_BRAIN_Z - 18)] = SB_IDS["cerebellum"]
+    vol[(stem <= 4) & (z >= -50) & (z <= SB_BRAIN_Z)] = SB_IDS["brain"]            # brainstem, down the canal
+    vol[(np.hypot(x - 15, y - 5) <= 3) & (z >= -50) & (r > RADII["brain"])] = SB_IDS["vessel"]
+
+    return nib.Nifti1Image(vol, affine)
+
+
+@pytest.fixture(scope="module")
+def jaw_head():
+    return make_head_with_jaw()
+
+
+def test_skull_base_closed_by_default(jaw_head):
+    layers = mb.build_bem_layers(jaw_head, SB_LABELS, **FIT)
+    assert mb.check_bem(layers, verbose=False)
+
+    # the inner skull stops at the foramen magnum (bottom of the cerebellum), not down
+    # the spinal canal or the vessel
+    assert layers["inner_skull"].points[:, 2].min() > SB_BRAIN_BOTTOM - 3
+    # the outer skull closes under the skull sphere (bottom at z = -24), leaving out the
+    # jaw (top at z = -30) and the vertebra (top at z = -32)
+    assert layers["outer_skull"].points[:, 2].min() > SB_BRAIN_Z - RADII["bone"] - 4
+    # the skin still encloses everything
+    assert layers["skin"].points[:, 2].min() < -48
+
+
+def test_skull_base_kept_when_disabled(jaw_head):
+    layers = mb.build_bem_layers(jaw_head, SB_LABELS, close_skull_base=False, **FIT)
+    # today's behaviour: the vessel, brainstem and jaw are all wrapped in the skull
+    assert layers["inner_skull"].points[:, 2].min() < -40
+    assert layers["outer_skull"].points[:, 2].min() < -45
+
+
+def test_skull_thickness_keeps_near_bone(jaw_head):
+    # with 20 mm, the tops of the jaw and the vertebra (14-16 mm below the brain) are
+    # within reach: the outer skull goes below the bound of test_skull_base_closed_by_default
+    layers = mb.build_bem_layers(jaw_head, SB_LABELS, skull_thickness=20.0, **FIT)
+    assert layers["outer_skull"].points[:, 2].min() < SB_BRAIN_Z - RADII["bone"] - 8
+
+
+def test_skull_base_outer_floor(jaw_head):
+    seen = []
+    real = mb.bem.fit_surface_to_mask
+
+    def spy(mask, **kw):
+        seen.append(kw["z_floor"])
+        return real(mask, **kw)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("mindmap_bem.bem.fit_surface_to_mask", spy)
+        mb.build_bem_layers(jaw_head, SB_LABELS, closing_radius=3, iterations=1)
+        mb.build_bem_layers(jaw_head, SB_LABELS, closing_radius=3, iterations=1, close_skull_base=False)
+        mb.build_bem_layers(jaw_head, SB_LABELS, closing_radius=3, iterations=1, z_floors={"outer_skull": 7.0})
+
+    floors = mb.bem.DEFAULT_Z_FLOORS
+    assert seen[:3] == [floors["inner_skull"], None, floors["skin"]]        # no floor under the closed skull
+    assert seen[3:6] == [floors["inner_skull"], floors["outer_skull"], floors["skin"]]
+    assert seen[7] == 7.0                                                   # an explicit floor wins
 
 
 # --- output ---------------------------------------------------------------
@@ -676,6 +799,15 @@ def test_cli_build_no_check(monkeypatch, tmp_path):
     assert seen["check"] is False
 
 
+def test_cli_skull_base(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr("mindmap_bem.cli.build_bem", lambda *a, **kw: seen.update(kw))
+    cli_main(["build", "seg.nii.gz", "--out", str(tmp_path)])
+    assert seen["close_skull_base"] is True and seen["skull_thickness"] == 10.0
+    cli_main(["build", "seg.nii.gz", "--out", str(tmp_path), "--no-close-skull-base", "--skull-thickness", "15"])
+    assert seen["close_skull_base"] is False and seen["skull_thickness"] == 15.0
+
+
 # CLI wiring only: the CLI can't set z_floors, and with the default floors the synthetic
 # head folds with some VTK versions (see test_z_floor_in_mm), hence --no-check
 @pytest.mark.filterwarnings("ignore:Writing BEM layers that fail check_bem")
@@ -711,7 +843,7 @@ def test_cli_run_arguments(monkeypatch, tmp_path, capsys):
     # defaults
     cli_main(["run", "sub01", "t1.nii.gz", "--out", str(tmp_path)])
     assert seen["labels"] == "charm" and seen["t2"] is None and seen["rerun_charm"] is False
-    assert (seen["n_smooth"], seen["iterations"], seen["closing_radius"]) == (20, 100, 10.0)
+    assert (seen["n_smooth"], seen["iterations"], seen["closing_radius"]) == (10, 100, 10.0)
     assert seen["charm_kwargs"]["extra_args"] == () and seen["check"] is True
     assert f"{tmp_path}/bem" in capsys.readouterr().out
 

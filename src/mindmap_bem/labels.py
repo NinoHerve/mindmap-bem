@@ -7,6 +7,13 @@ A label config has two sections:
 - ``label_map``: readable tissue category -> list of integer segmentation IDs.
 - ``layers``: BEM layer -> list of categories *or other layers* (inheritance),
   so that each layer contains everything enclosed by the layer below it.
+- ``skull_base`` (optional): categories used to close the skull below the
+  brain (``build_bem_layers(close_skull_base=True)``):
+
+  - ``vessels``: kept in the inner skull only next to the rest of it, so
+    the surface doesn't follow the vessels down the neck;
+  - ``foramen_magnum``: the inner skull is cut below the lowest voxel of
+    these (e.g. the cerebellum), so it doesn't run down the spinal canal.
 
 Author: Nino Herve
 License: MIT
@@ -68,6 +75,31 @@ def read_bem_labels(config: str | Path | dict) -> dict[str, list[int]]:
         raise KeyError(f"'{item}' not found in label_map or layers.")
 
     return {layer: sorted(set(resolve_item(layer, ()))) for layer in layers_def}
+
+
+def read_skull_base(config: str | Path | dict) -> dict[str, list[int]]:
+    """
+    Resolve a label config's optional ``skull_base`` section into
+    ``{"vessels": [ids], "foramen_magnum": [ids]}``.
+
+    Lists are empty when the config has no such section, or when ``config``
+    is an already resolved ``{layer: [ids]}`` dict.
+    """
+    if isinstance(config, (str, Path)):
+        config = _load_config(config)
+
+    label_map = config.get("label_map", {})
+    section = config.get("skull_base") or {}
+
+    def resolve(items):
+        ids = []
+        for item in items:
+            if item not in label_map:
+                raise KeyError(f"skull_base: '{item}' not found in label_map.")
+            ids.extend(label_map[item])
+        return sorted(set(ids))
+
+    return {key: resolve(section.get(key, [])) for key in ("vessels", "foramen_magnum")}
 
 
 def _load_config(config: str | Path) -> dict:
